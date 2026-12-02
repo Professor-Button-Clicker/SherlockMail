@@ -676,11 +676,11 @@
                   <p class="form-hint" style="margin:-4px 0 12px">Attachments always stay inside each collected email, which is never changed. These options collect more alongside it.</p>
                   <div class="wiz-toggle-row">
                     <label class="wiz-toggle-card">
-                      <input type="checkbox" id="wiz-collect-drive" checked>
+                      <input type="checkbox" id="wiz-collect-drive" checked onchange="wizLinkedSignIns()">
                       <div class="toggle-card-body">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
                         <span>Download linked cloud files</span>
-                        <span class="toggle-hint">After the mail is collected, files linked from Google Drive, OneDrive or SharePoint are downloaded with the Google or Microsoft account signed in to SherlockMail and hashed. Links that can't be downloaded (Dropbox, Box, no access) are listed with the reason.</span>
+                        <span class="toggle-hint">After the mail is collected, the files it links to are downloaded and hashed, whatever kind of mailbox is collected: Google Drive links with the Google sign-in, OneDrive and SharePoint links with the Microsoft sign-in, and public links from any of them, Dropbox and Box without a sign-in. Links that can't be downloaded are listed with the reason.</span>
                       </div>
                     </label>
                     <label class="wiz-toggle-card">
@@ -692,6 +692,7 @@
                       </div>
                     </label>
                   </div>
+                  <div id="wiz-linked-signins" class="linked-signins" role="status"></div>
                 </div>
 
                 <div class="wiz-section">
@@ -1083,12 +1084,21 @@
           <!-- Cloud Sub-panel -->
           <div class="sub-panel" id="forensics-cloud">
             <h3 style="margin-bottom:16px">Cloud Attachment Detection</h3>
-            <p style="color:var(--text-muted);font-size:13px;margin-bottom:16px">Scans email bodies for Google Drive, OneDrive, SharePoint, Dropbox, and Box links.</p>
+            <p style="color:var(--text-muted);font-size:13px;margin-bottom:16px">Scans email bodies for Google Drive, OneDrive, SharePoint, Dropbox, and Box links, including links rewritten by Safe Links or Proofpoint.</p>
             <div style="display:flex;gap:12px;align-items:center;margin-bottom:20px">
               <button class="btn btn-primary" onclick="runCloudScan()">Scan for Cloud Links</button>
               <span id="cloud-status"></span>
             </div>
             <div id="cloud-results"></div>
+            <h3 style="margin:28px 0 8px">Download Linked Files Again</h3>
+            <p style="color:var(--text-muted);font-size:13px;margin-bottom:12px">Tries the linked files this project's latest collection could not download, for example after signing in to Google or Microsoft. Files downloaded before are left alone; new ones go in the same collection folder, with their own list and log.</p>
+            <div id="cloud-linked-signins" class="linked-signins" role="status"></div>
+            <div style="display:flex;gap:12px;align-items:center;margin:12px 0 20px">
+              <button class="btn btn-secondary" onclick="linkedSignInsInto('cloud-linked-signins', 'cloud')">Check sign-ins</button>
+              <button class="btn btn-primary" id="cloud-linked-retry" onclick="cloudRetryLinked()">Download missed linked files</button>
+              <span id="cloud-linked-status" role="status"></span>
+            </div>
+            <div id="cloud-linked-results"></div>
           </div>
 
           <!-- Timestamps Sub-panel -->

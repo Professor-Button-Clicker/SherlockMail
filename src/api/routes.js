@@ -36,7 +36,7 @@ import { TimestampService } from '../services/timestamp-service.js';
 import { runCollection, supportsEngine, enumerateFolders, COLLECTION_PROFILES } from '../services/collection-engine.js';
 import { normalizeQuery, planQuery, describeQuery, describeKeys, matchesLocally } from '../services/collection-query.js';
 import { driveAvailability, driveProviderFor, collectDrive, estimateDrive, writeDriveManifest, safeSegment } from '../services/drive-collector.js';
-import { collectLinkedFiles, writeLinkedFilesManifest, LINKED_FOLDER_NAME } from '../services/linked-files.js';
+import { collectLinkedFiles, writeLinkedFilesManifest, LINKED_FOLDER_NAME, linkedSignIns, describeSignIns, storedLinkKey } from '../services/linked-files.js';
 import { simpleParser } from 'mailparser';
 import {
   getAuthStatus, getAuthUrl, saveCredentials, loadCredentials,
@@ -420,6 +420,8 @@ function writeAcquisitionLogs(logsDir, sessionName, ad) {
         `  Not downloaded (reason recorded per link): ${ad.linkedStats.notDownloaded}`,
         `  Failed: ${ad.linkedStats.failed}`,
         ...Object.entries(ad.linkedStats.accounts || {}).map(([k, v]) => `  Opened with ${k === 'google' ? 'Google' : 'Microsoft'} account: ${v}`),
+        ...(ad.linkedStats.publicLinks ? [`  Opened as public links, without a sign-in: ${ad.linkedStats.publicLinks}`] : []),
+        ...Object.entries(ad.linkedStats.needsSignIn || {}).filter(([, n]) => n > 0).map(([k, n]) => `  Still need a ${k === 'google' ? 'Google' : 'Microsoft'} sign-in: ${n}`),
       ]),
     ] : []),
     ``,
@@ -1469,6 +1471,13 @@ async function runCollectionJob(ctx) {
     live.write(`Output: ${sessionDir}${differentialFolder ? ' (differential acquisition folder)' : ''}; logs ${logsDir}`);
     live.write(`Query: ${describeQuery(query)}`);
     if (wantsEmail) live.write(`Attachments: ${ctx.attachmentFiles ? 'also saved as separate hashed files beside each EML' : 'kept inside each original EML only'}; linked cloud files: ${ctx.linkedFiles ? 'downloaded after the mail' : 'not downloaded'}`);
+    if (ctx.linkedFiles && wantsEmail) {
+      try {
+        live.write(`Linked cloud files are opened with: ${describeSignIns(await linkedSignIns({ signal }))}`);
+      } catch (err) {
+        live.write(`Linked cloud files: the sign-ins could not be checked (${err.message})`);
+      }
+    }
     for (const note of queryPlan.notes) live.write(`  ${note}`);
     if (unsupportedLabels.length) live.write(`  Not supported by ${protocol} and NOT applied: ${unsupportedLabels.join(', ')}`);
 
@@ -1733,6 +1742,13 @@ async function runCollectionJob(ctx) {
     // A folder that could not be read means items were never listed; the collection is not complete.
     const folderFailures = errors.filter(e => e.type === 'folder_error').length;
     if (!fatal && !canceled && folderFailures && !completionType.startsWith('completed_with_errors')) completionType = 'completed_with_errors_remaining_items';
+    // Linked cloud files that failed (a sign-in that no longer works, a link Graph would not open) were asked
+    // for and not collected, so the collection is not error-free even when every message was downloaded.
+    const linkedFailed = linkedResult?.stats?.failed || 0;
+    if (!fatal && !canceled && linkedFailed && !completionType.startsWith('completed_with_errors')) {
+      completionType = 'completed_with_errors_download_complete';
+      errors.push({ error: `Linked cloud files: ${linkedFailed} of ${linkedResult.stats.found} could not be downloaded (each reason is in the linked cloud files list)`, timestamp: new Date().toISOString(), type: 'linked_files_failed' });
+    }
     const status = canceled ? 'canceled'
       : fatal ? 'failed'
       : (failedAll > 0 || folderFailures > 0) && acquiredAll === 0 ? 'failed'
@@ -1902,6 +1918,7 @@ async function runCollectionJob(ctx) {
       attachmentFiles: attachmentSummary ? { ...attachmentSummary, manifest: attachmentManifest } : null,
       linkedFiles: linkedResult ? {
         error: linkedResult.error || null, stats: linkedStats, folder: linkedStats?.downloaded ? path.join(sessionDir, LINKED_FOLDER_NAME) : null, manifest: linkedManifest,
+        signIns: linkedResult.signIns || null,
         notDownloaded: notDownloaded.slice(0, 50).map(r => ({ provider: r.providerLabel, url: r.url, name: r.name || null, reason: r.reason, messages: r.messages.length })),
       } : null,
     };
@@ -3300,6 +3317,73 @@ router.post('/projects/:id/cloud-attachments/download', async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Which accounts linked files would be opened with right now; each sign-in is really tried.
+router.get('/linked-files/sign-ins', async (req, res) => {
+  try {
+    res.json(await linkedSignIns({ check: req.query.check !== '0' }));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// The linked files a collection could not download, tried again (after signing in, say) into the same
+// collection folder. Files downloaded before are left alone; a new list and log are written beside the others.
+const linkedRetries = new Set();
+router.post('/projects/:id/linked-files/retry', async (req, res) => {
+  const project = getProject(req.params.id);
+  if (!project) return res.status(404).json({ error: 'Project not found' });
+  if (activeCollections.has(project.id) || linkedRetries.has(project.id)) return res.status(409).json({ error: 'Wait for the running collection to finish' });
+  const acquisitions = getAcquisitions(project.id);
+  const acq = req.body?.acquisitionId ? acquisitions.find(a => a.id === req.body.acquisitionId) : acquisitions.find(a => a.session_dir);
+  if (!acq) return res.status(404).json({ error: 'No collection to retry linked files for' });
+  if (!acq.session_dir || !fs.existsSync(acq.session_dir)) return res.status(400).json({ error: `The collection folder is not available: ${acq.session_dir || 'none recorded'}` });
+  linkedRetries.add(project.id);
+  try {
+    const root = path.join(acq.session_dir, LINKED_FOLDER_NAME);
+    const inRoot = p => !!p && path.resolve(p).toLowerCase().startsWith(path.resolve(root).toLowerCase() + path.sep);
+    const already = new Map();
+    for (const d of getCloudDownloads(project.id)) {
+      if (d.stage !== 'downloaded' || !inRoot(d.local_path) || !fs.existsSync(d.local_path)) continue;
+      const key = storedLinkKey(d.provider, d.remote_url);
+      if (!already.has(key)) already.set(key, { name: d.file_name, mimeType: d.mime_type, localPath: d.local_path, size: d.file_size, md5: d.hash_md5, sha1: d.hash_sha1, sha256: d.hash_sha256, downloadedAt: d.completed_at });
+    }
+    const logsDir = path.join(acq.session_dir, 'Logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const lines = [];
+    const log = line => lines.push(`${new Date().toISOString()} ${line}`);
+    log(`Linked cloud files tried again for acquisition ${acq.id} (project "${project.name}")`);
+    const result = await collectLinkedFiles({
+      messages: iterateProjectMessages(project.id, { acquisitionId: acq.id }), outDir: acq.session_dir, progress: {}, log, already,
+      onRecord: r => {
+        for (const m of r.messages) {
+          saveDriveLink({ id: crypto.randomUUID(), projectId: project.id, messageId: m.id, provider: r.provider, url: r.url, fileId: r.fileId, status: r.status, downloadedAt: r.downloadedAt, localPath: r.localPath, size: r.size, sha256: r.sha256 });
+        }
+        saveCloudDownload({
+          id: r.id, projectId: project.id, provider: r.provider, remoteUrl: r.url, fileName: r.name, fileSize: r.size, mimeType: r.mimeType,
+          stage: r.status, localPath: r.localPath, hashMd5: r.md5, hashSha1: r.sha1, hashSha256: r.sha256,
+          error: r.status === 'downloaded' ? null : r.reason, startedAt: r.downloadedAt, completedAt: r.downloadedAt,
+        });
+      },
+    });
+    const manifest = writeLinkedFilesManifest(logsDir, `retry_${ts}`, result);
+    const logFile = path.join(logsDir, `linked_cloud_files_retry_${ts}.log`);
+    fs.writeFileSync(logFile, lines.map(l => `${l}\r\n`).join(''));
+    const st = result.stats;
+    addAuditEntry(project.id, 'LINKED_FILES_RETRIED', `Linked cloud files tried again: ${st.found} found, ${st.earlier} already downloaded, ${st.downloaded} downloaded now (${st.verified} verified, ${st.publicLinks} as public links), ${st.notDownloaded} not downloaded, ${st.failed} failed`, { acquisitionId: acq.id, stats: st, manifest, log: logFile }, project.examiner_name);
+    const notDownloaded = result.records.filter(r => !['downloaded', 'hash_mismatch'].includes(r.status));
+    res.json({
+      acquisitionId: acq.id, stats: st, manifest, log: logFile, signIns: result.signIns,
+      folder: st.downloaded || st.earlier ? root : null,
+      notDownloaded: notDownloaded.slice(0, 50).map(r => ({ provider: r.providerLabel, url: r.url, name: r.name || null, reason: r.reason, messages: r.messages.length })),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  } finally {
+    linkedRetries.delete(project.id);
   }
 });
 

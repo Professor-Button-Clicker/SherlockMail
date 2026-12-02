@@ -76,7 +76,8 @@ After collection, the Review tab provides:
 - **Inline search engine** supporting boolean operators, regex, wildcards, fuzzy matching, proximity search, field-specific queries (`from:`, `to:`, `subject:`, `sent:`), and date ranges
 - **Email threading** reconstructed from In-Reply-To and References headers
 - **Signature checks and decryption**: S/MIME signatures are verified against the collected bytes and the signer's certificate chain; encrypted S/MIME messages can be decrypted to a separate copy with the recipient's key. PGP messages are flagged but not verified or decrypted, which needs the keys in a PGP tool
-- **Cloud attachment detection** identifying links to Google Drive, OneDrive, SharePoint, Dropbox, and Box
+- **Cloud attachment detection** identifying links to Google Drive, OneDrive, SharePoint, Dropbox, and Box, including links rewritten by Microsoft Safe Links or Proofpoint
+- **Linked cloud files** downloaded and hashed whatever kind of mailbox was collected: Google links with the Google sign-in, OneDrive and SharePoint links with the Microsoft sign-in, and public links from any of the five providers without a sign-in. Links that were missed (an expired sign-in, say) can be tried again later; files downloaded before are left alone
 
 ### 4. Quality Control
 

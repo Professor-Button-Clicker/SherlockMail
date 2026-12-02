@@ -17,6 +17,9 @@ const SCOPES = [
   'https://www.googleapis.com/auth/drive.readonly',
 ];
 
+// Test hook: a stand-in for Google's token endpoint.
+const GOOGLE_TOKEN_URL = process.env.SHERLOCKMAIL_GOOGLE_TOKEN_URL || null;
+
 let oAuth2Client = null;
 let callbackServer = null;
 const authWaiters = createAuthWaiters();
@@ -53,17 +56,18 @@ export function getOAuth2Client() {
   const creds = loadCredentials();
   if (!creds) return null;
 
-  oAuth2Client = new google.auth.OAuth2(
-    creds.client_id,
-    creds.client_secret,
-    'http://localhost:3847/oauth2callback'
-  );
+  oAuth2Client = new google.auth.OAuth2({
+    clientId: creds.client_id,
+    clientSecret: creds.client_secret,
+    redirectUri: 'http://localhost:3847/oauth2callback',
+    ...(GOOGLE_TOKEN_URL ? { endpoints: { oauth2TokenUrl: GOOGLE_TOKEN_URL } } : {}),
+  });
 
   const tokens = loadTokens();
   if (tokens) {
     oAuth2Client.setCredentials(tokens);
     oAuth2Client.on('tokens', (newTokens) => {
-      const merged = { ...tokens, ...newTokens };
+      const merged = { ...(loadTokens() || tokens), ...newTokens, ...issuedAt(newTokens) };
       saveTokens(merged);
     });
   }
@@ -76,6 +80,26 @@ function loadTokens() {
     return JSON.parse(fs.readFileSync(getTokensPath(), 'utf8'));
   }
   return null;
+}
+
+// Google gives apps whose consent screen is in "Testing" refresh tokens that stop working after about 7 days
+// (refresh_token_expires_in). The time a refresh token was issued is kept so the status can say when.
+function issuedAt(tokens) {
+  return tokens?.refresh_token ? { refresh_token_issued_at: Date.now() } : {};
+}
+
+// Google answers "invalid_grant" when the saved sign-in has expired or was revoked; only signing in again helps.
+export function isInvalidGrant(err) {
+  return err?.response?.data?.error === 'invalid_grant' || /invalid_grant/.test(String(err?.message || err || ''));
+}
+
+export const GOOGLE_SIGNIN_EXPIRED = 'The Google sign-in has expired or was revoked (Google answered "invalid_grant"). Click "Authorize with Google" in Collect step 1 to sign in again.';
+
+// Remembered until the next sign-in replaces the saved tokens, so the status stops saying "Authorized".
+export function markSignInExpired(reason = GOOGLE_SIGNIN_EXPIRED) {
+  const tokens = loadTokens();
+  if (!tokens || tokens.sign_in_invalid) return;
+  saveTokens({ ...tokens, sign_in_invalid: { at: new Date().toISOString(), reason } });
 }
 
 function saveTokens(tokens) {
@@ -103,7 +127,16 @@ export function getAuthUrl(features = []) {
 export async function getGoogleAccessToken() {
   const client = getOAuth2Client();
   if (!client || !getAuthStatus().authorized) throw new Error('Google account not authorized. Click "Authorize with Google" first.');
-  const { token } = await client.getAccessToken();
+  let token;
+  try {
+    ({ token } = await client.getAccessToken());
+  } catch (err) {
+    if (isInvalidGrant(err)) {
+      markSignInExpired();
+      throw new Error(GOOGLE_SIGNIN_EXPIRED);
+    }
+    throw err;
+  }
   if (!token) throw new Error('Google did not issue an access token');
   return token;
 }
@@ -115,6 +148,17 @@ export function getAuthStatus() {
   const tokens = loadTokens();
   if (!tokens) return { configured: true, authorized: false };
 
+  const refreshExpiresAt = tokens.refresh_token_issued_at && tokens.refresh_token_expires_in
+    ? tokens.refresh_token_issued_at + tokens.refresh_token_expires_in * 1000 : null;
+  if (tokens.sign_in_invalid) {
+    return { configured: true, authorized: false, signInExpired: true, reason: tokens.sign_in_invalid.reason, since: tokens.sign_in_invalid.at };
+  }
+  if (refreshExpiresAt && refreshExpiresAt < Date.now()) {
+    return {
+      configured: true, authorized: false, signInExpired: true, since: new Date(refreshExpiresAt).toISOString(),
+      reason: `The Google sign-in expired on ${new Date(refreshExpiresAt).toISOString()} (Google limits sign-ins for this app to ${Math.round(tokens.refresh_token_expires_in / 86400)} days). Click "Authorize with Google" to sign in again.`,
+    };
+  }
   const expired = tokens.expiry_date && tokens.expiry_date < Date.now();
   const hasRefresh = !!tokens.refresh_token;
 
@@ -124,6 +168,7 @@ export function getAuthStatus() {
     hasRefreshToken: hasRefresh,
     expired,
     expiryDate: tokens.expiry_date ? new Date(tokens.expiry_date).toISOString() : null,
+    signInExpiresAt: refreshExpiresAt ? new Date(refreshExpiresAt).toISOString() : null,
   };
 }
 
@@ -133,11 +178,11 @@ export async function handleAuthCode(code) {
 
   const { tokens } = await client.getToken(code);
   client.setCredentials(tokens);
-  saveTokens(tokens);
+  saveTokens({ ...tokens, ...issuedAt(tokens) });
 
   client.on('tokens', (newTokens) => {
     const current = loadTokens() || {};
-    const merged = { ...current, ...newTokens };
+    const merged = { ...current, ...newTokens, ...issuedAt(newTokens) };
     saveTokens(merged);
   });
 

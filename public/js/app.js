@@ -2062,6 +2062,7 @@ function wizGoToStep(step) {
   const target = document.getElementById(`wiz-step-${step}`);
   if (target) target.classList.add('active');
   document.querySelector('.wizard-body')?.scrollTo(0, 0);
+  if (step === 2) wizLinkedSignIns();
 
   const backBtn = document.getElementById('wiz-btn-back');
   const nextBtn = document.getElementById('wiz-btn-next');
@@ -3370,21 +3371,133 @@ function wizShowResults(result) {
   </details>` : ''}`;
 }
 
+// --- Linked cloud files: the sign-ins they are opened with, and trying missed links again ---
+const LINKED_PROVIDERS = { google: ['Google', 'Google Drive and Docs links'], microsoft: ['Microsoft', 'OneDrive and SharePoint links'] };
+const LINKED_STATES = { ready: 'Ready', expired: 'Sign-in expired', not_signed_in: 'Not signed in', not_configured: 'Not set up', problem: 'Problem' };
+
+function linkedSignInRows(signIns, where) {
+  const rows = Object.entries(LINKED_PROVIDERS).map(([key, [label, files]]) => {
+    const x = signIns?.[key] || { state: 'problem', reason: 'Could not be checked' };
+    const ready = x.state === 'ready';
+    const detail = ready ? `opened with ${esc(x.account || `the signed-in ${label} account`)}`
+      : `${esc(String(x.reason || '').replace(/\.$/, ''))}. Public links are still downloaded.`;
+    // A working sign-in is never replaced from here: it may be the one the mailbox itself is collected with.
+    const button = ready || x.state === 'not_configured' ? '<span></span>'
+      : `<button type="button" class="btn btn-primary btn-sm" onclick="linkedSignIn('${key}', '${where}')">Sign in with ${label}</button>`;
+    return `<div class="linked-signin-row"><span class="${ready ? 'verify-pass' : 'verify-fail'}">${LINKED_STATES[x.state] || 'Problem'}</span><span><strong>${label}</strong> (${files}): ${detail}</span>${button}</div>`;
+  });
+  rows.push('<div class="linked-signin-row"><span class="verify-pass">No sign-in</span><span><strong>Dropbox and Box</strong>: public links are downloaded; private ones are listed with the reason.</span><span></span></div>');
+  return rows.join('');
+}
+
+async function linkedSignInsInto(id, where) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.innerHTML = '<span class="form-hint">Checking the sign-ins linked files are opened with...</span>';
+  try {
+    el.innerHTML = linkedSignInRows(await api('/linked-files/sign-ins'), where);
+  } catch (err) {
+    el.innerHTML = `<span class="verify-fail">The sign-ins could not be checked: ${esc(err.message)}</span>`;
+  }
+}
+
+function wizLinkedSignIns() {
+  const el = document.getElementById('wiz-linked-signins');
+  if (!el) return;
+  if (!document.getElementById('wiz-collect-drive')?.checked) { el.innerHTML = ''; return; }
+  linkedSignInsInto('wiz-linked-signins', 'wizard');
+}
+
+async function linkedSignIn(provider, where) {
+  const label = LINKED_PROVIDERS[provider][0];
+  try {
+    const { url } = await api(`/oauth/${provider}/authorize`);
+    if (!url) { toast(`${label} sign-in is not set up`); return; }
+    window.open(url, '_blank');
+    toast(`Finish the ${label} sign-in in your browser`);
+    const result = await api(`/oauth/${provider}/wait`);
+    toast(result.success ? `Signed in with ${label}` : `${label} sign-in failed: ${result.error || 'unknown'}`);
+  } catch (err) {
+    toast(`${label} sign-in failed: ${err.message}`);
+  }
+  if (where === 'wizard') wizLinkedSignIns();
+  else if (where === 'cloud') linkedSignInsInto('cloud-linked-signins', 'cloud');
+  else if (where === 'results') linkedSignInsInto('wiz-linked-result-signins', 'results');
+  try { gmailCheckStatus(); msCheckStatus(); } catch (_) {}
+}
+
+function linkedStatsLine(s) {
+  return `${s.found.toLocaleString()} linked file(s) found. ${s.earlier ? `${s.earlier.toLocaleString()} already downloaded earlier; ` : ''}${s.downloaded.toLocaleString()} downloaded${s.earlier ? ' now' : ''} (${formatBytes(s.bytes || 0)}), ${s.verified.toLocaleString()} verified against the provider's checksum${s.publicLinks ? `, ${s.publicLinks.toLocaleString()} opened as public links without a sign-in` : ''}${s.mismatched ? `, <span style="color:var(--danger)">${s.mismatched} did not match</span>` : ''}${s.failed ? `, <span style="color:var(--danger)">${s.failed} failed</span>` : ''}; ${s.notDownloaded.toLocaleString()} not downloaded.`;
+}
+
+function linkedWhyList(notDownloaded) {
+  if (!notDownloaded?.length) return '';
+  return `<details style="margin-top:8px"><summary style="cursor:pointer">Why ${notDownloaded.length === 1 ? 'one link was' : `${notDownloaded.length} links were`} not downloaded</summary>
+      <ul style="font-size:13px;margin:8px 0 0 18px">${notDownloaded.map(n => `<li><strong>${esc(n.provider)}</strong> <code>${esc(n.url)}</code>: ${esc(n.reason)}</li>`).join('')}</ul>
+    </details>`;
+}
+
 function wizLinkedFilesBlock(lf) {
-  if (lf.error) return `<div class="wiz-result-block"><div class="wiz-result-title">Linked cloud files</div><div style="color:var(--danger)">Could not be processed: ${esc(lf.error)}</div></div>`;
+  if (lf.error) return `<div class="wiz-result-block" id="wiz-linked-block"><div class="wiz-result-title">Linked cloud files</div><div style="color:var(--danger)">Could not be processed: ${esc(lf.error)}</div></div>`;
   const s = lf.stats;
-  if (!s.found) return `<div class="wiz-result-block"><div class="wiz-result-title">Linked cloud files</div><div>No Google Drive, OneDrive, SharePoint, Dropbox or Box links in the collected messages.</div></div>`;
+  if (!s.found) return `<div class="wiz-result-block" id="wiz-linked-block"><div class="wiz-result-title">Linked cloud files</div><div>No Google Drive, OneDrive, SharePoint, Dropbox or Box links in the collected messages.</div></div>`;
   const accounts = Object.entries(s.accounts || {}).map(([k, v]) => `${k === 'google' ? 'Google' : 'Microsoft'}: ${esc(v)}`).join('; ');
-  return `<div class="wiz-result-block">
+  const needs = Object.entries(LINKED_PROVIDERS).filter(([k]) => s.needsSignIn?.[k] > 0);
+  const missed = (s.notDownloaded || 0) + (s.failed || 0);
+  return `<div class="wiz-result-block" id="wiz-linked-block">
     <div class="wiz-result-title">Linked cloud files</div>
-    <div>${s.found.toLocaleString()} linked file(s) found. ${s.downloaded.toLocaleString()} downloaded (${formatBytes(s.bytes || 0)}), ${s.verified.toLocaleString()} verified against the provider's checksum${s.mismatched ? `, <span style="color:var(--danger)">${s.mismatched} did not match</span>` : ''}${s.failed ? `, <span style="color:var(--danger)">${s.failed} failed</span>` : ''}; ${s.notDownloaded.toLocaleString()} not downloaded.</div>
+    <div>${linkedStatsLine(s)}</div>
     ${accounts ? `<div style="margin-top:4px;color:var(--text-secondary)">Opened with ${accounts}</div>` : ''}
     ${lf.folder ? `<div style="margin-top:4px"><code>${esc(lf.folder)}</code></div>` : ''}
-    ${lf.notDownloaded?.length ? `<details style="margin-top:8px"><summary style="cursor:pointer">Why ${lf.notDownloaded.length === 1 ? 'one link was' : `${lf.notDownloaded.length} links were`} not downloaded</summary>
-      <ul style="font-size:13px;margin:8px 0 0 18px">${lf.notDownloaded.map(n => `<li><strong>${esc(n.provider)}</strong> <code>${esc(n.url)}</code>: ${esc(n.reason)}</li>`).join('')}</ul>
-    </details>` : ''}
+    ${needs.map(([k, [label]]) => `<div style="margin-top:8px"><span class="verify-fail">${s.needsSignIn[k].toLocaleString()} link(s) need a ${label} sign-in.</span> Sign in, then try the missed links again.</div>`).join('')}
+    ${needs.length ? `<div id="wiz-linked-result-signins" class="linked-signins">${linkedSignInRows(lf.signIns, 'results')}</div>` : ''}
+    ${linkedWhyList(lf.notDownloaded)}
     ${lf.manifest ? `<div style="margin-top:4px">Every link, with the messages it came from: <code>${esc(lf.manifest)}</code></div>` : ''}
+    ${missed ? `<div style="margin-top:10px;display:flex;gap:12px;align-items:center"><button type="button" class="btn btn-secondary btn-sm" id="wiz-linked-retry" onclick="wizRetryLinked()">Try the ${missed.toLocaleString()} missed link(s) again</button><span id="wiz-linked-retry-status" role="status"></span></div>` : ''}
   </div>`;
+}
+
+async function retryLinkedFiles(acquisitionId) {
+  const r = await api(`/projects/${currentProject.id}/linked-files/retry`, { method: 'POST', body: acquisitionId ? { acquisitionId } : {} });
+  return { error: null, stats: r.stats, folder: r.folder, manifest: r.manifest, notDownloaded: r.notDownloaded, signIns: r.signIns };
+}
+
+async function wizRetryLinked() {
+  if (!currentProject) return;
+  const btn = document.getElementById('wiz-linked-retry');
+  const status = document.getElementById('wiz-linked-retry-status');
+  btn.disabled = true;
+  status.innerHTML = '<span style="color:var(--accent)">Trying the links again...</span>';
+  try {
+    const lf = await retryLinkedFiles(wizLastResult?.acquisitionId);
+    if (wizLastResult) wizLastResult.linkedFiles = lf;
+    document.getElementById('wiz-linked-block').outerHTML = wizLinkedFilesBlock(lf);
+    toast(`Linked files: ${lf.stats.downloaded} more downloaded`);
+  } catch (err) {
+    btn.disabled = false;
+    status.innerHTML = `<span class="verify-fail">${esc(err.message)}</span>`;
+  }
+}
+
+async function cloudRetryLinked() {
+  if (!currentProject) { toast('Select a project first'); return; }
+  const btn = document.getElementById('cloud-linked-retry');
+  const status = document.getElementById('cloud-linked-status');
+  btn.disabled = true;
+  status.innerHTML = '<span style="color:var(--accent)">Downloading...</span>';
+  try {
+    const lf = await retryLinkedFiles(null);
+    status.innerHTML = '<span class="verify-pass">Done</span>';
+    document.getElementById('cloud-linked-results').innerHTML = `<div>${linkedStatsLine(lf.stats)}</div>
+      ${lf.folder ? `<div style="margin-top:4px"><code>${esc(lf.folder)}</code></div>` : ''}
+      ${linkedWhyList(lf.notDownloaded)}
+      ${lf.manifest ? `<div style="margin-top:4px">Every link, with the messages it came from: <code>${esc(lf.manifest)}</code></div>` : ''}`;
+    linkedSignInsInto('cloud-linked-signins', 'cloud');
+  } catch (err) {
+    status.innerHTML = `<span class="verify-fail">${esc(err.message)}</span>`;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function wizOpenOutputFolder() {
@@ -3651,6 +3764,8 @@ async function gmailCheckStatus() {
     const status = await api('/oauth/google/status');
     if (!status.configured) {
       el.innerHTML = '<span style="color:var(--warning)">Not configured — upload client_secret JSON below</span>';
+    } else if (status.signInExpired) {
+      el.innerHTML = `<span class="verify-fail">${esc(status.reason || 'The Google sign-in has expired. Click "Authorize with Google" to sign in again.')}</span>`;
     } else if (!status.authorized) {
       el.innerHTML = '<span style="color:var(--warning)">Credentials loaded. Click "Authorize with Google" to connect.</span>';
     } else {

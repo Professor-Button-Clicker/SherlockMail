@@ -27,7 +27,7 @@ export class GmailHandler {
   async connect() {
     const status = getAuthStatus();
     if (!status.authorized) {
-      throw new Error('Google account not authorized. Click "Authorize with Google" first.');
+      throw new Error(status.signInExpired ? status.reason : 'Google account not authorized. Click "Authorize with Google" first.');
     }
 
     const auth = getOAuth2Client();

@@ -37,8 +37,9 @@ export function driveAvailability(protocol) {
   if (!provider) {
     return { available: false, provider: null, reason: 'Drive/Cloud collection needs the Gmail API (Google Drive) or Microsoft Graph/EWS with Microsoft sign-in (OneDrive). Choose one of those collection profiles in Step 1.' };
   }
-  const authorized = provider === 'google_drive' ? googleAuthStatus().authorized : msAuthStatus().authorized;
-  if (!authorized) {
+  const status = provider === 'google_drive' ? googleAuthStatus() : msAuthStatus();
+  if (!status.authorized) {
+    if (status.signInExpired) return { available: false, provider, reason: status.reason };
     return { available: false, provider, reason: provider === 'google_drive' ? 'Authorize with Google in Step 1 to collect Google Drive.' : 'Authorize with Microsoft in Step 1 to collect OneDrive.' };
   }
   return { available: true, provider };
@@ -124,7 +125,10 @@ export function uniquePath(used, dir, name, id) {
   let p = path.join(dir, name);
   if (used.has(p.toLowerCase())) {
     const ext = path.extname(name);
-    p = path.join(dir, `${name.slice(0, name.length - ext.length)} [${String(id).slice(0, 10)}]${ext}`);
+    const stem = `${name.slice(0, name.length - ext.length)} [${String(id).slice(0, 10)}]`;
+    p = path.join(dir, `${stem}${ext}`);
+    // Two files can share a name and the start of an id; a file already written is never written over.
+    for (let n = 2; used.has(p.toLowerCase()); n++) p = path.join(dir, `${stem} (${n})${ext}`);
   }
   used.add(p.toLowerCase());
   return p;
@@ -142,6 +146,8 @@ function inDateRange(iso, query) {
 export function transient(err) {
   const status = err.status || err.response?.status || (typeof err.code === 'number' ? err.code : null);
   if (status && status !== 429 && status >= 400 && status < 500) err.permanent = true;
+  // A redirect Graph will not complete (no location to follow) gives the same answer every time.
+  if (status >= 300 && status < 400) err.permanent = true;
   const ra = parseFloat(err.response?.headers?.['retry-after'] ?? err.retryAfter);
   if (!isNaN(ra)) err.retryAfterMs = ra * 1000;
   return err;
@@ -234,9 +240,10 @@ async function listGoogle(drive, query, signal, log) {
 
 export async function downloadGoogle(drive, item, target, signal) {
   const algos = ['md5', 'sha256'];
+  const options = { responseType: 'stream', signal, ...(item.requestHeaders ? { headers: item.requestHeaders } : {}) };
   const res = item.export
-    ? await drive.files.export({ fileId: item.remoteId, mimeType: item.export.mime }, { responseType: 'stream', signal })
-    : await drive.files.get({ fileId: item.remoteId, alt: 'media', acknowledgeAbuse: true, supportsAllDrives: true }, { responseType: 'stream', signal });
+    ? await drive.files.export({ fileId: item.remoteId, mimeType: item.export.mime }, options)
+    : await drive.files.get({ fileId: item.remoteId, alt: 'media', acknowledgeAbuse: true, supportsAllDrives: true }, options);
   return writeVerified(res.data, target, algos);
 }
 
@@ -249,8 +256,17 @@ export async function graphJson(url, signal, headers = {}) {
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    const err = new Error(body.error?.message || `Graph API error (${res.status})`);
+    // Graph usually explains itself in JSON; a refusal by the web server in front of it is an HTML page, and
+    // a redirect may come with no body at all. The reason recorded is a readable line in every case.
+    const text = await res.text().catch(() => '');
+    let body = {};
+    try { body = JSON.parse(text); } catch { /* not JSON */ }
+    const page = (/<title>([^<]*)<\/title>/i.exec(text)?.[1] || '').trim();
+    const heading = (/<h2>([^<]*)<\/h2>/i.exec(text)?.[1] || '').trim();
+    const location = res.headers.get('location');
+    const detail = [...new Set([page, heading].filter(Boolean))].join(': ')
+      || (res.status >= 300 && res.status < 400 ? (location ? `redirected to ${location}` : 'a redirect that does not say where') : '');
+    const err = new Error(body.error?.message || `Graph API error (${res.status})${detail ? `: ${detail}` : ''}`);
     err.status = res.status;
     err.retryAfter = res.headers.get('retry-after');
     throw transient(err);
