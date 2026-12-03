@@ -1995,7 +1995,7 @@ router.post('/projects/:id/collect/estimate', async (req, res) => {
         await handler.connect();
         const folders = protocol === 'pop3' ? ['INBOX'] : (Array.isArray(req.body.folders) && req.body.folders.length ? req.body.folders : ['INBOX']);
         const { listings, rawTotal, duplicatesMerged, folderErrors } = await enumerateFolders({
-          primary: handler, folders, searchCriteria: queryPlan.server, signal: controller.signal,
+          protocol, primary: handler, folders, searchCriteria: queryPlan.server, signal: controller.signal,
         });
         const refs = listings.flatMap(l => l.refs);
         const sized = refs.filter(r => r.size > 0);
@@ -3574,7 +3574,7 @@ router.post('/projects/:id/search/pre-acquisition', async (req, res) => {
     const result = { id: crypto.randomUUID(), projectId: project.id, criteria: query, protocol, uids: [], resultCount: 0, queryDescription: describeQuery(normalized), notes: plan.notes, unsupported: plan.unsupported.map(k => describeKeys([k])), checkedAfterDownload: plan.localKeys.length > 0 };
     if (supportsEngine(protocol)) {
       const targets = protocol === 'pop3' ? ['INBOX'] : (Array.isArray(folders) && folders.length ? folders : ['INBOX']);
-      const { listings, folderErrors, duplicatesMerged } = await enumerateFolders({ primary: handler, folders: targets, searchCriteria: plan.server });
+      const { listings, folderErrors, duplicatesMerged } = await enumerateFolders({ protocol, primary: handler, folders: targets, searchCriteria: plan.server });
       result.resultCount = listings.reduce((sum, l) => sum + l.refs.length, 0);
       result.uids = listings.flatMap(l => l.refs.map(r => r.serviceId || r.uid));
       result.folders = listings.map(l => ({ folder: l.folder, items: l.refs.length }));
@@ -4218,7 +4218,7 @@ router.get('/resilience/info', (req, res) => {
   res.json({
     profiles: COLLECTION_PROFILES,
     retries: 'Each item: up to 4 attempts with exponential backoff, then final rounds at the end of the run (up to 50), one try per round.',
-    quota: 'A provider quota refusal pauses all workers for the provider\'s Retry-After or 60 s and halves the request rate; items fail only after 15 minutes of refusals.',
+    quota: 'A provider quota refusal pauses all workers for the provider\'s Retry-After, or 60 s (Gmail API: 40 s); a paced protocol (Gmail API) then continues at 90% of what the provider accepted in the minute before; items fail only after 15 minutes of refusals.',
     connections: 'Extra IMAP sessions are waited for up to 20 s; a server that refuses them does not stop the collection.',
   });
 });

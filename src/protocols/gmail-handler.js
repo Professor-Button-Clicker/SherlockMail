@@ -257,8 +257,11 @@ export class GmailHandler {
     return { key: labelId, refs: selected.map((id, i) => ({ key: id, uid: i + 1, serviceId: id, globalKey: `gmail:${id}` })) };
   }
 
-  // messages.list returns no sizes, so the pre-collection estimate measures a random sample.
+  // messages.list returns no sizes, so the pre-collection estimate measures a random sample. Each
+  // sampled message costs 20 of the 6,000 quota units Google allows a minute, and a collection usually
+  // starts straight after the estimate, so the sample is kept to 30.
   async sampleSizes(refs, sampleSize = 100) {
+    sampleSize = Math.min(sampleSize, 30);
     const pool = refs.slice();
     const sample = [];
     while (pool.length && sample.length < sampleSize) {

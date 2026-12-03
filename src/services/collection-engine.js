@@ -4,14 +4,18 @@ import { v4 as uuidv4 } from 'uuid';
 import { protectionFlags } from './crypto-service.js';
 
 // Per-protocol throughput settings. Limits follow each provider's documented ceilings:
-// Graph allows 4 concurrent requests per mailbox; Gmail allows 15,000 quota units per user per minute
-// (messages.get = 5, so at most 50 messages/s) and starts at half that, slowing further if refused;
+// Graph allows 4 concurrent requests per mailbox. Gmail counts quota units per user per minute: since
+// May 2026 a full message (messages.get, format=raw) costs 60 units against 6,000 a minute, about 100
+// messages a minute, though some projects are allowed more. The Gmail pace therefore starts just under
+// that (startPerSec), rises while nothing is refused, and settles below whatever Google last accepted;
+// ratePerSec is only the upper bound. burst lets a small mailbox finish at once: the first few requests
+// go straight out and the pace then waits until it has caught up, so no minute exceeds the pace.
 // EWS GetItem is batched like FEC's BindToItems, IMAP uses parallel sessions with range FETCH.
 // batchBytes caps a batch by server-reported size so one connection never vanishes into a huge batch.
 export const COLLECTION_PROFILES = {
   imap:      { workers: 4, perWorkerConnection: true, batchSize: 50, batchBytes: 4 * 1024 * 1024 },
   pop3:      { workers: 1, perWorkerConnection: false, batchSize: 10, batchBytes: 4 * 1024 * 1024 },
-  gmail_api: { workers: 8, perWorkerConnection: false, batchSize: 1, ratePerSec: 25 },
+  gmail_api: { workers: 8, perWorkerConnection: false, batchSize: 1, ratePerSec: 25, startPerSec: 1.4, burst: 20, throttlePauseMs: 40000 },
   graph:     { workers: 4, perWorkerConnection: false, batchSize: 1 },
   ews:       { workers: 4, perWorkerConnection: false, batchSize: 20, batchBytes: 8 * 1024 * 1024 },
 };
@@ -45,12 +49,19 @@ const MAX_RETRY_AFTER_MS = 120000;
 // quota or a dropped session has time to clear between tries.
 const FINAL_RETRY_ROUNDS = 50;
 const FINAL_RETRY_DELAY_MS = Number(process.env.SHERLOCKMAIL_FINAL_RETRY_DELAY_MS) || 5000;
-// When a provider refuses a request for its rate quota, every worker pauses for one quota window (Gmail
-// counts per minute) unless the provider says how long to wait. Waiting for quota is not a failed
+// When a provider refuses a request for its rate quota, every worker pauses unless the provider says how
+// long to wait: 60 s, or the protocol's own throttlePauseMs (Gmail API: 40 s). A request refused again
+// straight after a pause simply starts another pause. Waiting for quota is not a failed
 // attempt; items fail only once the provider has refused every request for THROTTLE_GIVE_UP_MS.
-const THROTTLE_PAUSE_MS = Number(process.env.SHERLOCKMAIL_THROTTLE_PAUSE_MS) || 60000;
+const THROTTLE_PAUSE_OVERRIDE_MS = Number(process.env.SHERLOCKMAIL_THROTTLE_PAUSE_MS) || 0;
+const THROTTLE_PAUSE_MS = THROTTLE_PAUSE_OVERRIDE_MS || 60000;
 const THROTTLE_GIVE_UP_MS = Number(process.env.SHERLOCKMAIL_THROTTLE_GIVE_UP_MS) || 15 * 60000;
-const MIN_RATE_PER_SEC = 2;
+const MIN_RATE_PER_SEC = 0.5;
+const QUOTA_WINDOW_MS = 60000;     // providers count requests per minute
+const PACE_STEP_MS = 60000;        // the pace is reconsidered after each minute without a refusal
+const PACE_HOLD_MS = 20 * 60000;   // after a refusal the pace stays put this long before trying higher
+const PACE_AFTER_REFUSAL = 0.9;    // fraction of what the provider accepted in the minute before it refused
+const PACE_MIN_LEARN = 5;          // fewer accepted requests than this since the last pause say nothing
 
 function abortableSleep(ms, signal) {
   if (!signal) return sleep(ms);
@@ -87,16 +98,42 @@ export async function withRetry(fn, { attempts = 4, baseMs = 500, maxMs = 30000,
   throw lastErr;
 }
 
-// Paces requests for all workers together (perSec 0: no pacing) and waits out provider quotas. A quota
-// refusal pauses every worker and halves the rate; the rate then creeps back up while requests succeed.
-class Pacer {
-  constructor(perSec = 0) {
+// Paces requests for all workers together (perSec 0: no pacing) and waits out provider quotas.
+//
+// The pace starts at startPerSec and rises by a tenth for every minute in which nothing is refused. When
+// the provider refuses, every worker pauses and the pace drops to 90% of what the provider actually
+// accepted in the minute before: that count is the quota, whatever the provider's documentation says.
+// The pace then stays there for PACE_HOLD_MS before it tries, 3% a minute, to go higher again. A refusal
+// straight after a pause means the provider's minute had not cleared yet and changes nothing.
+export class Pacer {
+  constructor(perSec = 0, pauseMs = 0, { startPerSec = 0, burst = 0 } = {}) {
+    // How long to pause when the provider refuses without saying how long to wait.
+    this.pauseMs = THROTTLE_PAUSE_OVERRIDE_MS || pauseMs || THROTTLE_PAUSE_MS;
     this.maxPerSec = perSec;
-    this.perSec = perSec;
+    this.perSec = perSec && startPerSec ? Math.min(perSec, startPerSec) : perSec;
+    this.credit = perSec ? burst : 0; // requests that may still go out at once, ahead of the pace
     this.nextSlot = 0;
     this.pausedUntil = 0;
     this.refusedSince = null; // first refusal since the last successful request
-    this.successes = 0;
+    this.accepted = [];       // when each request of the last minute was accepted
+    this.steadySince = null;  // start of the current stretch without a pause
+    this.lastStepAt = null;
+    this.holdUntil = 0;       // no going above the pace before this time
+    this.learned = false;     // a refusal has shown what the provider accepts
+  }
+
+  // Books the next request and returns how long to wait before sending it.
+  reserve(now = Date.now()) {
+    this.steadySince ??= now;
+    this.lastStepAt ??= now;
+    const interval = 1000 / this.perSec;
+    const slot = Math.max(now, this.nextSlot);
+    this.nextSlot = slot + interval;
+    if (this.credit > 0) {
+      this.credit--;
+      return 0;
+    }
+    return slot - now;
   }
 
   async take(signal) {
@@ -108,9 +145,8 @@ class Pacer {
         continue;
       }
       if (!this.perSec) return;
-      const slot = Math.max(now, this.nextSlot);
-      this.nextSlot = slot + 1000 / this.perSec;
-      if (slot > now) await abortableSleep(slot - now, signal);
+      const wait = this.reserve(now);
+      if (wait > 0) await abortableSleep(wait, signal);
       // A pause that began while this worker waited for its slot applies to it too.
       if (Date.now() >= this.pausedUntil) return;
     }
@@ -121,25 +157,53 @@ class Pacer {
     if (ms > 0) await abortableSleep(ms, signal);
   }
 
-  succeeded() {
+  // A request that is not paced (listing a folder) got through: the provider is answering again.
+  cleared() {
     this.refusedSince = null;
-    if (!this.perSec || this.perSec >= this.maxPerSec) return;
-    // Additive increase: one request/s more after about 30 s without a refusal.
-    if (++this.successes >= this.perSec * 30) {
-      this.perSec = Math.min(this.maxPerSec, this.perSec + 1);
-      this.successes = 0;
-    }
+  }
+
+  succeeded(now = Date.now()) {
+    this.refusedSince = null;
+    if (!this.perSec) return;
+    this.accepted.push(now);
+    while (this.accepted.length && this.accepted[0] <= now - QUOTA_WINDOW_MS) this.accepted.shift();
+    if (now < this.pausedUntil || this.perSec >= this.maxPerSec) return;
+    if (now - (this.lastStepAt ?? now) < PACE_STEP_MS) return;
+    this.lastStepAt = now;
+    if (now < this.holdUntil) return;
+    // Quick while the provider has never refused, careful once it has shown where its limit is.
+    this.perSec = Math.min(this.maxPerSec, this.perSec * (this.learned ? 1.03 : 1.1));
   }
 
   // Returns the new pause, or null when already pausing: requests that were in flight when the first
-  // refusal arrived are refused too and must not halve the rate again.
-  refused(pauseMs) {
-    const now = Date.now();
+  // refusal arrived are refused too and must not lower the pace again.
+  refused(pauseMs, now = Date.now()) {
     this.refusedSince ??= now;
     if (now < this.pausedUntil) return null;
-    if (this.perSec) this.perSec = Math.max(Math.min(MIN_RATE_PER_SEC, this.maxPerSec), this.perSec / 2);
+    if (this.perSec) {
+      while (this.accepted.length && this.accepted[0] <= now - QUOTA_WINDOW_MS) this.accepted.shift();
+      const since = this.steadySince ?? now;
+      const sinceResume = this.accepted.filter(t => t >= since).length;
+      if (sinceResume >= PACE_MIN_LEARN) {
+        const before = this.perSec;
+        if (now - since >= QUOTA_WINDOW_MS) {
+          // A full minute at this pace: the count the provider accepted in it is its limit.
+          const observed = this.accepted.length / (QUOTA_WINDOW_MS / 1000);
+          this.perSec = Math.max(MIN_RATE_PER_SEC, before / 2, Math.min(before, PACE_AFTER_REFUSAL * observed));
+          this.learned = true;
+          this.holdUntil = now + pauseMs + PACE_HOLD_MS;
+        } else {
+          // Less than a minute since the last pause: the count is incomplete, so only ease off a little.
+          this.perSec = Math.max(MIN_RATE_PER_SEC, before * 0.85);
+        }
+        this.perSec = Math.min(this.maxPerSec, this.perSec);
+      }
+      this.credit = 0;
+    }
     this.pausedUntil = now + pauseMs;
-    this.successes = 0;
+    this.steadySince = this.pausedUntil;
+    this.lastStepAt = this.pausedUntil;
+    this.nextSlot = this.pausedUntil;
     return { pauseMs, perSec: this.perSec };
   }
 
@@ -148,7 +212,10 @@ class Pacer {
   }
 }
 
-const formatRate = perSec => (Number.isInteger(perSec) ? String(perSec) : perSec.toFixed(1));
+// Slow paces read better per minute: "84 requests/min" rather than "1.4 requests/s".
+const formatRate = perSec => (perSec < 10
+  ? `${Math.round(perSec * 60)} requests/min`
+  : `${Number.isInteger(perSec) ? perSec : perSec.toFixed(1)} requests/s`);
 
 function quotaGiveUpError(err) {
   const minutes = Math.round(THROTTLE_GIVE_UP_MS / 60000);
@@ -167,13 +234,13 @@ function withNote(err, note) {
 // Shared handling of a quota refusal: pause everyone, report it once per pause, and wait. Returns false
 // once the provider has refused everything for THROTTLE_GIVE_UP_MS.
 async function waitOutQuota(pacer, err, { signal, progress, onThrottle }) {
-  const pauseMs = err.retryAfterMs != null ? Math.min(Math.max(err.retryAfterMs, 1000), MAX_RETRY_AFTER_MS) : THROTTLE_PAUSE_MS;
+  const pauseMs = err.retryAfterMs != null ? Math.min(Math.max(err.retryAfterMs, 1000), MAX_RETRY_AFTER_MS) : pacer.pauseMs;
   pacer.lastRefusal = err;
   const pause = pacer.refused(pauseMs);
   if (pacer.exhausted()) return false;
   if (pause && progress) {
     const detail = `Quota reached: pausing all requests for ${Math.round(pauseMs / 1000)} s`
-      + (pause.perSec ? `, then continuing at ${formatRate(pause.perSec)} requests/s` : '');
+      + (pause.perSec ? `, then continuing at ${formatRate(pause.perSec)}` : '');
     progress.throttlePauses = (progress.throttlePauses || 0) + 1;
     progress.quotaPausedUntil = pacer.pausedUntil;
     progress.statusDetail = detail;
@@ -393,7 +460,7 @@ function assignWeights(refs, progress) {
  * Lists every selected folder (with any server-side criteria) and merges Gmail label copies, without
  * downloading anything. Used by the collection itself and by the pre-collection estimate.
  */
-export async function enumerateFolders({ primary, folders, limit = 0, searchCriteria, progress, signal, onFolderError, pacer = new Pacer(), onThrottle }) {
+export async function enumerateFolders({ primary, folders, limit = 0, searchCriteria, progress, signal, onFolderError, protocol, pacer = new Pacer(0, COLLECTION_PROFILES[protocol]?.throttlePauseMs || 0), onThrottle }) {
   const listings = [];
   const folderErrors = [];
   for (const [index, folder] of folders.entries()) {
@@ -409,7 +476,7 @@ export async function enumerateFolders({ primary, folders, limit = 0, searchCrit
       const { key, refs } = await withRetry(() => primary.enumerate(folder, { limit, searchCriteria }), {
         attempts: 3, signal, onThrottle: err => waitOutQuota(pacer, err, { signal, progress, onThrottle }),
       });
-      pacer.succeeded();
+      pacer.cleared();
       listings.push({ folder, key, refs });
       if (progress) progress.total += refs.length;
     } catch (caught) {
@@ -438,7 +505,7 @@ export async function runCollection({
   const extraHandlers = [];
   progress.bytesDone = progress.bytesDone || 0;
   progress.deferred = 0;
-  const pacer = new Pacer(profile.ratePerSec || 0);
+  const pacer = new Pacer(profile.ratePerSec || 0, profile.throttlePauseMs || 0, { startPerSec: profile.startPerSec, burst: profile.burst });
   const throttle = err => waitOutQuota(pacer, err, { signal, progress, onThrottle });
 
   try {
