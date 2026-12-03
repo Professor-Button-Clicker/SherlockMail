@@ -585,7 +585,7 @@ router.get('/projects/:id/collect/events', (req, res) => {
 // ── Dashboard Stats ──
 router.get('/stats', (req, res) => {
   const stats = getStats();
-  stats.version = '0.10.5';
+  stats.version = '0.10.6';
   stats.nodeVersion = process.versions.node;
   res.json(stats);
 });
@@ -2651,7 +2651,7 @@ router.get('/projects/:id/chain-of-custody', (req, res) => {
     reportVersion: '1.0',
     toolInfo: {
       name: 'SherlockMail',
-      version: '0.10.5',
+      version: '0.10.6',
       description: 'Forensic email collection tool',
     },
     caseInfo: {
@@ -2920,7 +2920,7 @@ router.get('/projects/:id/verify', async (req, res) => {
 
   const verification = {
     timestamp: new Date().toISOString(),
-    toolVersion: '0.10.5',
+    toolVersion: '0.10.6',
     projectId: req.params.id,
     projectName: project.name,
     examiner: project.examiner_name,
